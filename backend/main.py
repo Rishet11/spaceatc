@@ -43,6 +43,11 @@ from contextlib import asynccontextmanager
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Sentry agent tracing. Must run before the FastAPI app is created so the
+# FastAPI/Starlette integrations can hook in. No-op without SENTRY_DSN.
+from backend.observability import init_sentry  # noqa: E402
+init_sentry()
+
 # ---------------------------------------------------------------------------
 # Simulation time warp
 # ---------------------------------------------------------------------------

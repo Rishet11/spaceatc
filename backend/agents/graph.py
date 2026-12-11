@@ -17,6 +17,7 @@ from backend.agents.nodes.operator_agent import generate_operator_bid
 from backend.agents.nodes.tle_ingestion import ingest_tle
 from backend.agents.state import AgentState, initial_state
 from backend.config import settings
+from backend.observability import agent_span
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,8 @@ def route_after_hitl(state: AgentState) -> str:
     if decision == "approve":
         return "execute_maneuver"
     return END
+
+AGENT_NAME = "spaceatc-negotiation"
 
 _checkpointer_cm = None
 _compiled_graph = None
@@ -91,6 +94,20 @@ async def run_pipeline(session_id: str) -> AgentState:
     Start a fresh pipeline run.
     """
     logger.info(f"Starting pipeline for session: {session_id}")
+    # One invoke_agent span per run. The LangGraph thread id doubles as the
+    # Sentry conversation id, so this trace and the post-HITL resume trace are
+    # grouped as one conversation.
+    with agent_span(
+        AGENT_NAME, conversation_id=session_id, model=settings.groq_model,
+        attributes={"spaceatc.pipeline.stage": "pre_hitl"},
+    ) as span:
+        final = await _run_pipeline(session_id)
+        span.set_attribute("spaceatc.phase", str(final.get("phase")))
+        span.set_attribute("spaceatc.conjunctions", len(final.get("active_conjunctions") or []))
+        return final
+
+
+async def _run_pipeline(session_id: str) -> AgentState:
     app = await get_graph()
     state = initial_state(session_id)
     config = {"configurable": {"thread_id": session_id}}
@@ -121,6 +138,16 @@ async def resume_after_hitl(session_id: str, decision: str) -> AgentState:
     Resume a paused pipeline after receiving human approval/veto.
     """
     logger.info(f"Resuming pipeline for session {session_id} with decision: {decision}")
+    with agent_span(
+        AGENT_NAME, conversation_id=session_id, model=settings.groq_model,
+        attributes={"spaceatc.pipeline.stage": "post_hitl", "spaceatc.hitl.decision": decision},
+    ) as span:
+        final = await _resume_after_hitl(session_id, decision)
+        span.set_attribute("spaceatc.phase", str(final.get("phase")))
+        return final
+
+
+async def _resume_after_hitl(session_id: str, decision: str) -> AgentState:
     app = await get_graph()
     config = {"configurable": {"thread_id": session_id}}
     

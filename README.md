@@ -176,6 +176,18 @@ curl -X POST http://localhost:7860/api/demo/inject
 # Click APPROVE in the browser when the HITL panel appears to execute the maneuver.
 ```
 
+### Sentry agent tracing (optional)
+Set `SENTRY_DSN` in `.env` (or as a secret on the Space) and every negotiation,
+operator agent, tool call and Groq call shows up as a span tree in Sentry, with
+token usage, finish reasons and latency. Without a DSN nothing is sent.
+```bash
+# Prints the span tree locally, sends nothing:
+python scripts/trace_demo.py --dry-run --fake-llm
+# Real run into your Sentry project (needs SENTRY_DSN and GROQ_API_KEY):
+python scripts/trace_demo.py
+```
+Details in [docs/SENTRY.md](docs/SENTRY.md).
+
 ### Run Tests
 ```bash
 pytest

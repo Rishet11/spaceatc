@@ -7,6 +7,7 @@ import logging
 from backend.agents.state import AgentState
 from backend.api.schemas import WSMessage, WSMessageType
 from backend.db.store import upsert_satellite
+from backend.observability import mark_failed, set_tool_result, tool_span
 from backend.orbital.tle_client import CELESTRAK_STARLINK_TLE, fetch_and_parse
 
 logger = logging.getLogger(__name__)
@@ -34,9 +35,19 @@ async def ingest_tle(state: AgentState) -> dict:
     logger.info("Node: ingest_tle starting...")
     
     # 1. Fetch & parse (track where the data actually came from)
-    satellites_raw, source = await fetch_and_parse(
-        CELESTRAK_STARLINK_TLE, return_source=True
-    )
+    with tool_span(
+        "fetch_tle",
+        description="Fetch Starlink TLEs from CelesTrak; fall back to the bundled cache",
+        arguments={"url": CELESTRAK_STARLINK_TLE},
+    ) as span:
+        satellites_raw, source = await fetch_and_parse(
+            CELESTRAK_STARLINK_TLE, return_source=True
+        )
+        span.set_attribute("spaceatc.tle.source", str(source))
+        span.set_attribute("spaceatc.tle.count", len(satellites_raw))
+        set_tool_result(span, {"source": source, "satellites": len(satellites_raw)})
+        if source == "unavailable" or not satellites_raw:
+            mark_failed(span, "no_tle_source")
 
     # 2. Take first 100
     top_100 = satellites_raw[:100]

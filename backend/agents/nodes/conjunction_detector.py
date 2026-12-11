@@ -10,11 +10,32 @@ from datetime import datetime, timezone, timedelta
 from backend.agents.state import AgentState
 from backend.api.schemas import WSMessage, WSMessageType
 from backend.db.store import insert_conjunction
+from backend.observability import set_tool_result, tool_span
 from backend.orbital.conjunction import ConjunctionInput, find_tca, PC_ALERT_THRESHOLD
 
 logger = logging.getLogger(__name__)
 
 async def detect_conjunctions(state: AgentState) -> dict:
+    """Traced wrapper: the screen is one execute_tool span in the agent trace."""
+    with tool_span(
+        "screen_conjunctions",
+        description="SGP4 coarse scan + scipy refinement over operator pairs, 3-day window",
+        arguments={"satellites": len(state.get("satellites") or []), "max_pairs": 20, "window_days": 3},
+    ) as span:
+        before = len(state.get("active_conjunctions") or [])
+        result = await _detect_conjunctions(state)
+        found = result.get("active_conjunctions") or []
+        new = found[before:]
+        span.set_attribute("spaceatc.conjunctions.new", len(new))
+        set_tool_result(span, [
+            {"pair": f"{c['sat_primary']} / {c['sat_secondary']}",
+             "miss_km": round(c["miss_distance_km"], 3), "pc": c["pc"]}
+            for c in new
+        ])
+        return result
+
+
+async def _detect_conjunctions(state: AgentState) -> dict:
     """
     Take first 20 pairs from different operators, run TCA placeholder.
     If pc > alert_threshold, save to DB and queue WS event.

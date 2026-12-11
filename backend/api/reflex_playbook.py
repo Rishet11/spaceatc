@@ -272,9 +272,19 @@ async def _llm_reflex_decision(
     status: str, threat_level: str, detected: bool, distance_m: float,
     translation: list[float], plays: list[dict],
     review_reasons: list[str] | None = None,
+    diag: dict | None = None,
 ) -> dict | None:
+    """``diag`` (optional) gets a ``fallback_reason`` key when this returns None,
+    so the trace can say WHY the deterministic fallback was used."""
     from backend.config import settings
+    from backend.observability import mark_failed, set_tool_result, tool_span
+
+    def _why(reason: str) -> None:
+        if diag is not None:
+            diag["fallback_reason"] = reason
+
     if not settings.groq_api_key:
+        _why("no_api_key")
         return None
     try:
         from backend.llm import groq_chat
@@ -306,19 +316,46 @@ async def _llm_reflex_decision(
             prompt,
             system="You are the onboard autonomous reflex agent of a satellite.",
             json_mode=True,
+            purpose="reflex_narrative",
         )
         if raw is None:
+            _why("llm_no_output")
             return None
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            _why("llm_invalid_json")
+            raise
         reasoning = [str(x) for x in data.get("reasoning", []) if str(x).strip()]
         if not reasoning:
+            _why("llm_empty_reasoning")
             return None
-        dodge = validate_dodge_command(data.get("dodge_command")) if need_cmd else None
+        dodge = None
+        if need_cmd:
+            with tool_span(
+                "validate_dodge_command",
+                description="Check the LLM's burn command against the deterministic safety envelope",
+                arguments={"dodge_command": data.get("dodge_command")},
+            ) as v_span:
+                dodge = validate_dodge_command(data.get("dodge_command"))
+                set_tool_result(v_span, dodge)
+                if dodge is None:
+                    mark_failed(v_span, "command_rejected")
         if need_cmd and dodge:
             reasoning.append("Command constraint validated successfully.")
 
-        review = review_reflex_narrative(reasoning, dodge, status, need_cmd)
+        with tool_span(
+            "content_review",
+            description="Deterministic, LLM-free check of the reflex narrative before it is cached",
+            arguments={"reasoning": reasoning, "status": status},
+        ) as r_span:
+            review = review_reflex_narrative(reasoning, dodge, status, need_cmd)
+            r_span.set_attribute("spaceatc.content_review.passed", bool(review.passed))
+            set_tool_result(r_span, {"passed": review.passed, "reasons": review.reasons})
+            if not review.passed:
+                mark_failed(r_span, "content_review_rejected")
         if not review.passed:
+            _why("content_review_rejected")
             logger.warning(
                 "Reflex narrative failed content review for band %s: %s",
                 status, review.reasons,
@@ -334,6 +371,8 @@ async def _llm_reflex_decision(
         }
     except Exception as e:  # noqa: BLE001 — any LLM failure falls back gracefully
         logger.error("Reflex LLM decision failed: %s", e)
+        if diag is not None and "fallback_reason" not in diag:
+            diag["fallback_reason"] = type(e).__name__
         return None
 
 
@@ -375,13 +414,36 @@ async def reflex_decision(
 
     cached = _DECISION_CACHE.get(status)
     if cached is None:
-        review_reasons: list[str] = []
-        cached = await _llm_reflex_decision(
-            status, threat_level, detected, distance_m, translation, plays,
-            review_reasons=review_reasons,
-        )
-        if cached is None:
-            cached = _fallback_decision(status, plays, review_reasons=review_reasons or None)
+        # Only a cache miss calls the model, so only a cache miss is an agent run
+        # in Sentry. Cached frames would just be noise.
+        from backend.config import settings
+        from backend.observability import agent_span, mark_failed
+
+        with agent_span(
+            "orbitmind-reflex", model=settings.groq_model,
+            attributes={
+                "spaceatc.reflex.status": status,
+                "spaceatc.reflex.threat_level": threat_level,
+                "spaceatc.reflex.range_m": round(float(distance_m), 2),
+                "spaceatc.reflex.plays": [p["name"] for p in plays],
+            },
+        ) as span:
+            review_reasons: list[str] = []
+            diag: dict = {}
+            cached = await _llm_reflex_decision(
+                status, threat_level, detected, distance_m, translation, plays,
+                review_reasons=review_reasons, diag=diag,
+            )
+            used_fallback = cached is None
+            if cached is None:
+                cached = _fallback_decision(status, plays, review_reasons=review_reasons or None)
+            span.set_attribute("spaceatc.reflex.used_fallback", used_fallback)
+            if used_fallback:
+                reason = diag.get("fallback_reason", "unknown")
+                span.set_attribute("spaceatc.reflex.fallback_reason", reason)
+                # A missing key is a config choice, not a failure.
+                if reason != "no_api_key":
+                    mark_failed(span, reason)
         _DECISION_CACHE[status] = cached
 
     play_name = plays[0]["name"] if plays else "n/a"
