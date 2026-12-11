@@ -25,3 +25,6 @@ ultralytics>=8.3.0
 opencv-python-headless>=4.9
 python-multipart>=0.0.9
 groq>=0.11
+# Agent tracing (backend/observability.py). 3.x is the span-streaming SDK the
+# manual gen_ai spans are written against; no-op unless SENTRY_DSN is set.
+sentry-sdk>=3.1.0,<4

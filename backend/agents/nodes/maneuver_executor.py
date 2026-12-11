@@ -9,10 +9,30 @@ from datetime import datetime, timezone
 from backend.agents.state import AgentState
 from backend.api.schemas import WSMessage, WSMessageType
 from backend.db.store import update_conjunction_status, upsert_satellite
+from backend.observability import set_tool_result, tool_span
 
 logger = logging.getLogger(__name__)
 
 async def execute_maneuver(state: AgentState) -> dict:
+    """Traced wrapper: the burn is one execute_tool span, after human approval."""
+    wp = state.get("winning_proposal") or {}
+    with tool_span(
+        "execute_maneuver",
+        description="Apply the human-approved burn: update fuel, maneuver count and orbit",
+        arguments={
+            "operator": wp.get("operator"),
+            "delta_v_ms": wp.get("delta_v_ms"),
+            "burn_direction": wp.get("burn_direction"),
+            "hitl_decision": state.get("hitl_decision"),
+        },
+    ) as span:
+        result = await _execute_maneuver(state)
+        span.set_attribute("spaceatc.phase", str(result.get("phase")))
+        set_tool_result(span, {"phase": result.get("phase")})
+        return result
+
+
+async def _execute_maneuver(state: AgentState) -> dict:
     """
     Execute the winning maneuver, update DB statuses, and send final WS event.
     """

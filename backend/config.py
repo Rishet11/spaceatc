@@ -37,6 +37,20 @@ class Settings(BaseSettings):
     # --- LLM (Groq) ---
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
+    # Optional knobs for gpt-oss on Groq, off by default (no behaviour change).
+    # GROQ_REASONING_EFFORT: low | medium | high. GROQ_MAX_TOKENS overrides the
+    # per-call completion budget (256 by default in backend/llm.py).
+    groq_reasoning_effort: str = ""
+    groq_max_tokens: int = 0
+
+    # --- Sentry agent tracing (backend/observability.py) ---
+    # Tracing stays off until SENTRY_DSN is set. Never commit a real DSN.
+    sentry_dsn: str = ""
+    sentry_environment: str = "development"
+    sentry_traces_sample_rate: float = 1.0
+    # Record prompts, model output and tool arguments on spans. The prompts
+    # here are orbital telemetry, not user data, so this defaults to on.
+    sentry_record_ai_io: bool = True
 
     # --- Database ---
     sqlite_path: str = "./spaceatc.db"

@@ -10,6 +10,7 @@ from backend.agents.state import AgentState
 from backend.api.schemas import WSMessage, WSMessageType
 from backend.content_review import review_negotiation_rationale
 from backend.db.store import insert_proposal
+from backend.observability import agent_span, mark_failed, set_tool_result, tool_span
 from backend.orbital.conjunction import ManeuverInput, compute_minimum_delta_v
 
 logger = logging.getLogger(__name__)
@@ -60,11 +61,41 @@ async def generate_operator_bid(state: AgentState) -> dict:
             burn_lead_time_minutes=60
         )
 
-        try:
-            m_out = compute_minimum_delta_v(m_input)
-        except ValueError as e:
-            logger.error("compute_minimum_delta_v failed for event %s: %s", current_event_id, e)
-            return {"phase": "resolved"}
+        # Each operator is its own agent in the trace, with the CW solver as its tool.
+        with agent_span(
+            f"operator-{maneuvering_sat['operator']}",
+            attributes={
+                "spaceatc.satellite": maneuvering_sat.get("name"),
+                "spaceatc.maneuver_count": maneuvering_sat.get("maneuver_count", 0),
+            },
+        ) as op_span, tool_span(
+            "compute_minimum_delta_v",
+            description="Clohessy-Wiltshire solve for the smallest burn that clears the conjunction",
+            arguments={
+                "maneuvering": maneuvering_sat.get("name"),
+                "other": other_sat.get("name"),
+                "tca": tca.isoformat(),
+                "burn_lead_time_minutes": 60,
+            },
+        ) as cw_span:
+            try:
+                m_out = compute_minimum_delta_v(m_input)
+            except ValueError as e:
+                logger.error("compute_minimum_delta_v failed for event %s: %s", current_event_id, e)
+                mark_failed(cw_span, "ValueError")
+                mark_failed(op_span, "bid_failed")
+                return {"phase": "resolved"}
+            set_tool_result(cw_span, {
+                "delta_v_ms": m_out.delta_v_ms,
+                "burn_direction": m_out.burn_direction,
+                "post_maneuver_miss_km": m_out.post_maneuver_miss_km,
+                "post_maneuver_pc": m_out.post_maneuver_pc,
+                "solver_iterations": len(m_out.trace) if isinstance(m_out.trace, (list, tuple)) else None,
+            })
+            op_span.set_attribute("spaceatc.bid.delta_v_ms", m_out.delta_v_ms)
+            op_span.set_attribute(
+                "spaceatc.bid.score", m_out.delta_v_ms + maneuvering_sat.get("maneuver_count", 0) * 0.1
+            )
 
         # Real per-satellite delta-V: each operator's CW computation uses its
         # own satellite's mean motion (derived from that satellite's TLE), so
@@ -134,11 +165,24 @@ async def generate_operator_bid(state: AgentState) -> dict:
     deterministic_rationale = f"{winner} selected: \u0394V {winner_dv:.3f} m/s. Mission impact: LOW."
     from backend.llm import groq_chat
     prompt = f"In one sentence, explain why {winner} was selected over {loser} for this maneuver. Delta-V values: {winner_dv:.3f} m/s vs {loser_dv:.3f} m/s."
-    llm_rationale = await groq_chat(prompt) or deterministic_rationale
+    raw_rationale = await groq_chat(prompt, purpose="negotiation_rationale")
+    llm_rationale = raw_rationale or deterministic_rationale
 
-    review = review_negotiation_rationale(
-        llm_rationale, winner, loser, winner_dv, fallback_text=deterministic_rationale
-    )
+    with tool_span(
+        "content_review",
+        description="Deterministic, LLM-free check of the rationale before it reaches the HITL panel",
+        arguments={"text": llm_rationale, "winner": winner, "loser": loser, "winner_dv": winner_dv},
+    ) as review_span:
+        review = review_negotiation_rationale(
+            llm_rationale, winner, loser, winner_dv, fallback_text=deterministic_rationale
+        )
+        # "llm" only when the model actually produced the text that passed.
+        source = "llm" if raw_rationale and review.passed else "deterministic"
+        review_span.set_attribute("spaceatc.content_review.passed", bool(review.passed))
+        review_span.set_attribute("spaceatc.rationale.source", source)
+        set_tool_result(review_span, {"passed": review.passed, "reasons": review.reasons, "source": source})
+        if not review.passed:
+            mark_failed(review_span, "content_review_rejected")
     rationale = review.reviewed_text
     winning_proposal["rationale"] = rationale
 
