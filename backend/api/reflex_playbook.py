@@ -14,6 +14,7 @@ Pure logic only (no OpenCV/torch imports) so it is unit-testable on its own.
 
 import json
 import logging
+import time
 
 from backend.content_review import review_reflex_narrative
 
@@ -107,10 +108,20 @@ WARNING_RANGE_M = 1.5
 # once per band per process — not on every video frame.
 _DECISION_CACHE: dict = {}
 
+# A fallback caused by a bad LLM reply (truncated JSON, empty output, failed
+# review, an exception) used to be cached for the life of the process, so one
+# bad reply meant the band never asked the model again. Now a fallback is only
+# served until its retry time, then the next frame in that band asks again.
+# A missing API key is a config choice, so that fallback is never retried.
+FALLBACK_RETRY_S = 30.0
+_FALLBACK_RETRY_AT: dict = {}
+_clock = time.monotonic
+
 
 def reset_decision_cache() -> None:
     """Clear the per-band decision cache (e.g. when the source video changes)."""
     _DECISION_CACHE.clear()
+    _FALLBACK_RETRY_AT.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +403,9 @@ async def reflex_decision(
     cached (and therefore before it can be served on every subsequent frame
     in that band) it must pass ``review_reflex_narrative``; a failed review
     causes the LLM result to be discarded in favour of the deterministic
-    fallback, and the fallback is cached instead.
+    fallback, and the fallback is cached instead. A cached fallback from a
+    bad LLM reply is retried after ``FALLBACK_RETRY_S`` (see
+    ``_FALLBACK_RETRY_AT``); a no-key fallback is kept.
 
     ``force_bad_narrative`` is DEMO SCAFFOLDING (default False): when True,
     the hardcoded ``_DEMO_BAD_NARRATIVE`` is run through the real reviewer to
@@ -413,6 +426,10 @@ async def reflex_decision(
         return decision_log, decision["dodge_command"], decision["content_review"]
 
     cached = _DECISION_CACHE.get(status)
+    retry_at = _FALLBACK_RETRY_AT.get(status)
+    is_retry = cached is not None and retry_at is not None and _clock() >= retry_at
+    if is_retry:
+        cached = None
     if cached is None:
         # Only a cache miss calls the model, so only a cache miss is an agent run
         # in Sentry. Cached frames would just be noise.
@@ -426,6 +443,7 @@ async def reflex_decision(
                 "spaceatc.reflex.threat_level": threat_level,
                 "spaceatc.reflex.range_m": round(float(distance_m), 2),
                 "spaceatc.reflex.plays": [p["name"] for p in plays],
+                "spaceatc.reflex.is_retry": is_retry,
             },
         ) as span:
             review_reasons: list[str] = []
@@ -438,12 +456,16 @@ async def reflex_decision(
             if cached is None:
                 cached = _fallback_decision(status, plays, review_reasons=review_reasons or None)
             span.set_attribute("spaceatc.reflex.used_fallback", used_fallback)
+            _FALLBACK_RETRY_AT.pop(status, None)
             if used_fallback:
                 reason = diag.get("fallback_reason", "unknown")
                 span.set_attribute("spaceatc.reflex.fallback_reason", reason)
-                # A missing key is a config choice, not a failure.
+                # A missing key is a config choice, not a failure, so it is
+                # neither marked failed nor retried.
                 if reason != "no_api_key":
                     mark_failed(span, reason)
+                    _FALLBACK_RETRY_AT[status] = _clock() + FALLBACK_RETRY_S
+                    span.set_attribute("spaceatc.reflex.retry_after_s", FALLBACK_RETRY_S)
         _DECISION_CACHE[status] = cached
 
     play_name = plays[0]["name"] if plays else "n/a"

@@ -204,3 +204,84 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+async def _bad_reply_fallback_is_retried(monkeypatch):
+    """One bad LLM reply must not lock a band onto the fallback forever. The
+    fallback is served until its retry time, then the model is asked again,
+    and a good answer replaces the fallback for good."""
+    from backend.api import reflex_playbook
+
+    reset_decision_cache()
+    monkeypatch.setattr("backend.config.settings.groq_api_key", "test-key")
+    now = [1000.0]
+    monkeypatch.setattr(reflex_playbook, "_clock", lambda: now[0])
+
+    good = json.dumps({
+        "reasoning": [
+            "Executing Evasion Maneuver: debris on tumbling close-approach vector.",
+            "Verdict: cross-track burn on +Y axis is required to clear the object.",
+        ],
+        "dodge_command": {
+            "axis": "Y", "delta_v_cm_s": 12, "duration_ms": 400,
+            "reason": "debris_tumbling_close_approach",
+        },
+    })
+    replies = ['{"reasoning": ["Executing Evas', good]  # first reply truncated mid-JSON
+    calls = []
+
+    async def fake_groq_chat(prompt, *, system=None, json_mode=False, max_tokens=256, purpose=None):
+        calls.append(purpose)
+        return replies[min(len(calls), len(replies)) - 1]
+
+    monkeypatch.setattr("backend.llm.groq_chat", fake_groq_chat)
+    args = ("CRITICAL", "RED", True, 0.9, [0.0, 0.0, 0.9], [1, 0, 0, 0])
+    try:
+        _log, _cmd, review = await reflex_decision(*args)
+        assert review["used_fallback"] is True
+        assert len(calls) == 1
+
+        # Before the retry time: still the cached fallback, no new model call.
+        now[0] += reflex_playbook.FALLBACK_RETRY_S - 1
+        _log, _cmd, review = await reflex_decision(*args)
+        assert review["used_fallback"] is True
+        assert len(calls) == 1
+
+        # After the retry time: the model is asked again and its answer ships.
+        now[0] += 2
+        log, cmd, review = await reflex_decision(*args)
+        assert len(calls) == 2
+        assert review["used_fallback"] is False
+        assert "Verdict: cross-track burn" in log
+        assert cmd is not None and cmd["axis"] == "Y"
+
+        # A good answer is cached for good: no more calls, however long we wait.
+        now[0] += 10 * reflex_playbook.FALLBACK_RETRY_S
+        await reflex_decision(*args)
+        assert len(calls) == 2
+    finally:
+        reset_decision_cache()
+
+
+async def _no_key_fallback_is_not_retried(monkeypatch):
+    from backend.api import reflex_playbook
+
+    reset_decision_cache()
+    monkeypatch.setattr("backend.config.settings.groq_api_key", "")
+    now = [1000.0]
+    monkeypatch.setattr(reflex_playbook, "_clock", lambda: now[0])
+    args = ("WARNING", "AMBER", True, 1.4, [0.0, 0.0, 1.4], [1, 0, 0, 0])
+    try:
+        await reflex_decision(*args)
+        assert "WARNING" in _DECISION_CACHE
+        assert "WARNING" not in reflex_playbook._FALLBACK_RETRY_AT
+    finally:
+        reset_decision_cache()
+
+
+def test_reflex_bad_reply_fallback_is_retried_after_interval(monkeypatch):
+    asyncio.run(_bad_reply_fallback_is_retried(monkeypatch))
+
+
+def test_reflex_no_key_fallback_is_not_retried(monkeypatch):
+    asyncio.run(_no_key_fallback_is_not_retried(monkeypatch))

@@ -36,6 +36,9 @@ a `chat` child, `validate_dodge_command` and `content_review`. When the LLM
 answer is unusable the agent span records `spaceatc.reflex.used_fallback` and
 `spaceatc.reflex.fallback_reason` (`llm_no_output`, `llm_invalid_json`,
 `llm_empty_reasoning`, `content_review_rejected`, or an exception name).
+A fallback caused by a bad reply is retried after 30 seconds
+(`FALLBACK_RETRY_S` in `backend/api/reflex_playbook.py`); the agent span then
+carries `spaceatc.reflex.is_retry: true`. A no-key fallback is kept.
 
 ## Attributes on chat spans
 
